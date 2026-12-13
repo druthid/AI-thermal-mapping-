@@ -1,0 +1,10 @@
+site_id,category,location,s2_date,ls_date,min_temp_c,mean_temp_c,max_temp_c,hotspot_pct
+1_cement_chittorgarh,Cement,"UltraTech Cement Works, Chittorgarh, Rajasthan (24.76°N, 74.61°E)",2026-12-09,2026-11-08,27.58,37.37,44.67,2.12
+2_coke_durgapur,Coke,"Durgapur Coke Oven Plant, Durgapur, West Bengal (23.51°N, 87.30°E)",2026-12-09,2026-11-08,25.83,30.15,39.87,4.13
+3_coal_mine_jharia,Coal Mine / Seam Fire,"Jharia Coalfield, Dhanbad, Jharkhand (23.75°N, 86.42°E)",2026-11-07,2026-11-07,25.54,30.99,58.36,4.86
+4_refinery_jamnagar,Refinery,"Reliance Refinery, Jamnagar, Gujarat (22.35°N, 69.87°E)",2026-11-25,2026-11-05,28.99,43.38,51.82,0.83
+5_steel_bhilai,Steel,"SAIL Bhilai Steel Plant, Bhilai, Chhattisgarh (21.19°N, 81.39°E)",2026-11-12,2026-11-29,22.67,28.63,43.26,3.43
+6_steel_vijayanagar,Steel,"JSW Vijayanagar Steel Plant, Toranagallu, Karnataka (15.20°N, 76.66°E)",2026-11-21,2026-11-10,25.18,37.89,53.89,0.24
+7_wildfire_uttarakhand,Wildfire,"Pauri Garhwal Forest Fire, Uttarakhand (29.99°N, 78.75°E)",2026-05-25,2026-05-17,25.68,34.57,47.83,2.18
+8_wildfire_india_nov_dec2026,Wildfire / Thermal Anomaly,"North-Central India Fire Hotspot (25.73°N, 78.08°E)",2026-12-06,2026-11-10,25.83,30.64,40.24,3.7
+9_wildfire_eonet_nov2026,Wildfire / Thermal Anomaly,"Central India Fire EONET_26439 (22.28°N, 79.86°E)",2026-12-08,2026-11-19,21.67,30.51,38.75,0.02

@@ -1,0 +1,12 @@
+flask
+gunicorn
+werkzeug
+requests
+numpy
+matplotlib
+pillow
+pystac-client
+planetary-computer
+rioxarray
+rasterio
+pyproj
