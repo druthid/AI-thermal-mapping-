@@ -198,13 +198,33 @@ def user_dict(row):
     }
 
 
+def is_site_present_massive(s: dict) -> bool:
+    if s.get("is_present_massive") is True:
+        return True
+    if not s.get("is_big_alert"):
+        return False
+    try:
+        t_max = float(s.get("max_temp_c") or 0)
+        delta_t = float(s.get("delta_t_c") or 0)
+        fluc = s.get("fluctuation_c")
+        if fluc is not None and float(fluc) >= 4.0:
+            return True
+        if t_max >= 50.0 or delta_t >= 18.0:
+            return True
+        if s.get("category") == "Unusual Fire" and t_max >= 45.0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def match_sites_for_user(user_row, sites: list) -> list:
     area = (user_row["area"] or "India").strip().lower()
     dept = user_row["department"]
     matched = []
 
     for s in sites:
-        if not s.get("is_big_alert"):
+        if not is_site_present_massive(s):
             continue
         loc_blob = f"{s.get('exact_location', '')} {s.get('state', '')} {s.get('name', '')}".lower()
         area_ok = area in ("india", "all india", "all", "") or (area in loc_blob)
@@ -221,7 +241,7 @@ def match_sites_for_user(user_row, sites: list) -> list:
 
     if not matched:
         for s in sites:
-            if not s.get("is_big_alert"):
+            if not is_site_present_massive(s):
                 continue
             loc_blob = f"{s.get('exact_location', '')} {s.get('state', '')}".lower()
             if area in ("india", "all india", "all", "") or (area in loc_blob):
@@ -307,10 +327,10 @@ def dispatch_offline_alerts_async(sites: list, only_user_id=None):
     ).start()
 
 
-def build_live_firms_alert_sites(limit: int = 6) -> list:
+def build_live_firms_alert_sites(limit: int = 3) -> list:
     live_sites = []
     for h in fetch_firms_south_asia_24h()[:limit]:
-        if h.get("frp", 0) < 8.0:
+        if h.get("frp", 0) < 12.0 and (h.get("temp_c") or 0) < 50.0:
             continue
         place_str, state_name = quick_village_and_state(h["lat"], h["lon"])
         exact_loc = place_str or f"{h['lat']:.4f} N, {h['lon']:.4f} E, India"
@@ -322,6 +342,7 @@ def build_live_firms_alert_sites(limit: int = 6) -> list:
             "exact_location": exact_loc,
             "max_temp_c": h.get("temp_c") or "--",
             "is_big_alert": True,
+            "is_present_massive": True,
             "status_text": f"Big Alert — {h['title']} ({h['source']}, {h['date']})",
         })
     return live_sites
@@ -705,7 +726,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="form-row-2">
             <div class="field">
               <label>Full Name</label>
-              <input id="regName" placeholder="e.g., Druthi D" required />
+              <input id="regName" placeholder="Enter full name" required />
             </div>
             <div class="field">
               <label>Department</label>
@@ -719,21 +740,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="form-row-2">
             <div class="field">
               <label>Mobile Number (for Offline SMS Alerts)</label>
-              <input id="regPhone" placeholder="e.g., +919876543210" required />
+              <input id="regPhone" placeholder="Enter +91 followed by mobile number" required />
             </div>
             <div class="field">
               <label>Email Address (for Offline Email Alerts)</label>
-              <input id="regEmail" type="email" placeholder="e.g., officer@example.com" required />
+              <input id="regEmail" type="email" placeholder="Enter email address" required />
             </div>
           </div>
           <div class="form-row-2">
             <div class="field">
               <label>Monitoring Area / State</label>
-              <input id="regArea" value="Karnataka" placeholder="e.g., Karnataka, Chhattisgarh, India" required />
+              <input id="regArea" value="" placeholder="Enter state, district, or village" required />
             </div>
             <div class="field">
               <label>Designation / Role</label>
-              <input id="regRole" placeholder="e.g., Range Officer / Safety Inspector" />
+              <input id="regRole" placeholder="Enter designation or role" />
             </div>
           </div>
           <div class="field">
@@ -846,7 +867,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
         <div class="live-search-box">
           <form class="live-search-row" id="liveSearchForm">
-            <input type="text" id="locQuery" placeholder="Search any location in India (e.g., Karnataka, Odisha, Jamnagar, Bengaluru)..." required />
+            <input type="text" id="locQuery" placeholder="Search any state, district, taluk, or village in India..." required />
             <input class="firms-input" id="firmsKey" type="text" placeholder="Optional NASA FIRMS Key" />
             <button class="btn-primary" type="submit" id="liveScanBtn">Search Location</button>
             <button class="btn-ghost" type="button" onclick="resetRegionFilter()">Show All India</button>
@@ -1044,13 +1065,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     function renderMajorEmergency(sites) {
       const box = document.getElementById("majorEmergencyBox");
-      const bigAlerts = sites.filter(s => s.is_big_alert);
-      if (!bigAlerts.length) {
+      const massiveNow = sites.filter(s => s.is_present_massive);
+      const liveMassive = (liveHotspots || []).filter(h => (h.frp || 0) >= 15 || (h.temp_c || 0) >= 50);
+      if (!massiveNow.length && !liveMassive.length) {
         box.classList.remove("show");
         return;
       }
+      if (liveMassive.length && !massiveNow.length) {
+        const h = liveMassive[0];
+        document.getElementById("majorTitle").textContent = `LIVE MASSIVE FIRE — ${h.place || (h.lat.toFixed(4) + ' N, ' + h.lon.toFixed(4) + ' E')}`;
+        document.getElementById("majorDesc").textContent = `${h.title} | Source: ${h.source} | Detected: ${h.date}`;
+        document.getElementById("majorInspectBtn").onclick = () => inspectLiveHotspot(h.lat, h.lon);
+        box.classList.add("show");
+        return;
+      }
       const userArea = (currentUser && currentUser.area ? currentUser.area : "").toLowerCase();
-      const sorted = [...bigAlerts].sort((a, b) => {
+      const sorted = [...massiveNow].sort((a, b) => {
         const aIn = userArea && `${a.exact_location} ${a.state}`.toLowerCase().includes(userArea) ? 1 : 0;
         const bIn = userArea && `${b.exact_location} ${b.state}`.toLowerCase().includes(userArea) ? 1 : 0;
         if (bIn !== aIn) return bIn - aIn;
@@ -1118,22 +1148,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (alarmAudioCtx.state === "suspended") alarmAudioCtx.resume();
       } catch (err) {}
 
+      const btn = document.getElementById("loginSubmitBtn");
       const errEl = document.getElementById("loginErr");
       errEl.textContent = "";
-      const res = await fetch("/api/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          identifier: document.getElementById("loginIdentifier").value.trim(),
-          password: document.getElementById("loginPassword").value
-        })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        errEl.textContent = data.error || "Login failed.";
-        return;
+      btn.disabled = true;
+      btn.textContent = "Logging in...";
+
+      try {
+        const res = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            identifier: document.getElementById("loginIdentifier").value.trim(),
+            password: document.getElementById("loginPassword").value
+          })
+        });
+        const raw = await res.text();
+        let data = {};
+        try { data = JSON.parse(raw); } catch (_) { data = { error: "Server is waking up, please click Login again." }; }
+        if (!res.ok) {
+          errEl.textContent = data.error || "Login failed.";
+          return;
+        }
+        enterApp(data.user, data.area_alerts || []);
+      } catch (err) {
+        errEl.textContent = "Network error: " + (err.message || "Please try again.");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Login";
       }
-      enterApp(data.user, data.area_alerts || []);
     });
 
     document.getElementById("registerForm").addEventListener("submit", async (e) => {
@@ -1143,27 +1186,40 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (alarmAudioCtx.state === "suspended") alarmAudioCtx.resume();
       } catch (err) {}
 
+      const btn = document.getElementById("regSubmitBtn");
       const errEl = document.getElementById("regErr");
       errEl.textContent = "";
-      const res = await fetch("/api/register", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: document.getElementById("regName").value.trim(),
-          department: document.getElementById("regDept").value,
-          phone: document.getElementById("regPhone").value.trim(),
-          email: document.getElementById("regEmail").value.trim(),
-          area: document.getElementById("regArea").value.trim(),
-          designation: document.getElementById("regRole").value.trim(),
-          password: document.getElementById("regPassword").value
-        })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        errEl.textContent = data.error || "Registration failed.";
-        return;
+      btn.disabled = true;
+      btn.textContent = "Saving...";
+
+      try {
+        const res = await fetch("/api/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: document.getElementById("regName").value.trim(),
+            department: document.getElementById("regDept").value,
+            phone: document.getElementById("regPhone").value.trim(),
+            email: document.getElementById("regEmail").value.trim(),
+            area: document.getElementById("regArea").value.trim(),
+            designation: document.getElementById("regRole").value.trim(),
+            password: document.getElementById("regPassword").value
+          })
+        });
+        const raw = await res.text();
+        let data = {};
+        try { data = JSON.parse(raw); } catch (_) { data = { error: "Server error while saving. Please try again." }; }
+        if (!res.ok) {
+          errEl.textContent = data.error || "Registration failed.";
+          return;
+        }
+        enterApp(data.user, data.area_alerts || []);
+      } catch (err) {
+        errEl.textContent = "Network error: " + (err.message || "Please try again.");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Save Details & Enter";
       }
-      enterApp(data.user, data.area_alerts || []);
     });
 
     function toggleDrawer(open) {
@@ -1242,7 +1298,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     async function fetchVisibleVillages() {
       if (!map || !villagesLayer) return;
-      if (map.getZoom() < 9) {
+      if (map.getZoom() < 10) {
         villagesLayer.clearLayers();
         return;
       }
@@ -1620,7 +1676,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             startContinuousAlarm([data.scanned_site], currentUser);
           }
         } else if (liveHotspots.length > 0 && currentUser) {
-          const liveAlertCards = liveHotspots.slice(0, 3).map((h, i) => ({
+          const massiveLive = liveHotspots.filter(h => (h.frp || 0) >= 15 || (h.temp_c || 0) >= 50);
+          const liveAlertCards = massiveLive.slice(0, 3).map((h, i) => ({
             id: `live_hp_${h.lat}_${h.lon}_${i}`,
             category: "Unusual Fire",
             exact_location: h.place || `${h.lat.toFixed(4)} N, ${h.lon.toFixed(4)} E`,
@@ -1693,11 +1750,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
 
     async function loadInitial() {
-      const [sitesRes, firesRes] = await Promise.all([fetch("/api/sites"), fetch("/api/live_india_fires")]);
-      allSites = await sitesRes.json();
-      liveHotspots = await firesRes.json();
-      renderPills();
-      renderAll();
+      try {
+        const sitesRes = await fetch("/api/sites");
+        if (sitesRes.ok) {
+          allSites = await sitesRes.json();
+          renderPills();
+          renderAll();
+        }
+      } catch (e) {}
+      try {
+        const firesRes = await fetch("/api/live_india_fires");
+        if (firesRes.ok) {
+          liveHotspots = await firesRes.json();
+          renderAll();
+        }
+      } catch (e) {}
     }
 
     if (currentUser) {
@@ -1962,7 +2029,17 @@ def enrich_record(r: dict) -> dict:
         float(r.get("hotspot_pct", 0)),
         fluctuation_c=r.get("fluctuation_c"),
     )
+    loc_tail = (r.get("exact_location") or "").split(",")[-1].strip()
+    if loc_tail and loc_tail.lower() != "india":
+        r["state"] = loc_tail
     r["is_big_alert"] = is_big
+    r["is_present_massive"] = is_site_present_massive({
+        "is_big_alert": is_big,
+        "category": r["category"],
+        "max_temp_c": r.get("max_temp_c", 0),
+        "delta_t_c": r.get("delta_t_c", 0),
+        "fluctuation_c": r.get("fluctuation_c"),
+    })
     r["status_text"] = status_text
     r["z_score"] = z
     return r
@@ -2014,18 +2091,44 @@ def parse_existing_csv() -> list:
     return records
 
 
+_META_LOCK = threading.Lock()
+_META_CACHE = None
+
+
+def save_metadata(records: list):
+    global _META_CACHE
+    with _META_LOCK:
+        _META_CACHE = list(records)
+        tmp_path = METADATA_JSON + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(records, f, indent=2)
+        os.replace(tmp_path, METADATA_JSON)
+
+
 def load_metadata() -> list:
-    if os.path.exists(METADATA_JSON):
-        with open(METADATA_JSON, "r", encoding="utf-8") as f:
-            records = [enrich_record(r) for r in json.load(f)]
-        with open(METADATA_JSON, "w", encoding="utf-8") as f:
-            json.dump(records, f, indent=2)
-        return records
-    records = parse_existing_csv()
-    if records:
-        with open(METADATA_JSON, "w", encoding="utf-8") as f:
-            json.dump(records, f, indent=2)
-    return records
+    global _META_CACHE
+    with _META_LOCK:
+        if _META_CACHE is not None:
+            return list(_META_CACHE)
+        if os.path.exists(METADATA_JSON):
+            try:
+                with open(METADATA_JSON, "r", encoding="utf-8") as f:
+                    records = [enrich_record(r) for r in json.load(f)]
+                _META_CACHE = records
+                return list(records)
+            except Exception:
+                pass
+        records = parse_existing_csv()
+        if records:
+            _META_CACHE = records
+            try:
+                tmp_path = METADATA_JSON + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(records, f, indent=2)
+                os.replace(tmp_path, METADATA_JSON)
+            except Exception:
+                pass
+        return list(records)
 
 
 def scan_modis_hotspots(bounds, max_points: int = 5) -> list:
@@ -2124,19 +2227,18 @@ def _format_acq_ist(acq_date: str, acq_time: str) -> str:
 
 def fetch_firms_south_asia_24h() -> list:
     now = time.time()
-    if _FIRMS_CACHE["rows"] and (now - _FIRMS_CACHE["ts"]) < 600:
+    if _FIRMS_CACHE["rows"] and (now - _FIRMS_CACHE["ts"]) < 900:
         return _FIRMS_CACHE["rows"]
 
     feeds = [
         ("NOAA-20 VIIRS 375m", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_South_Asia_24h.csv", "bright_ti4"),
         ("NOAA-21 VIIRS 375m", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-21-viirs-c2/csv/J2_VIIRS_C2_South_Asia_24h.csv", "bright_ti4"),
-        ("MODIS C6.1 1km", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/modis-c6.1/csv/MODIS_C6_1_South_Asia_24h.csv", "brightness"),
     ]
 
     def pull_csv(label, url, temp_col):
         items = []
         try:
-            r = requests.get(url, headers={"User-Agent": "AIThermalMappingProject/1.0"}, timeout=6)
+            r = requests.get(url, headers={"User-Agent": "AIThermalMappingProject/1.0"}, timeout=4.5)
             if not (r.ok and "latitude" in r.text):
                 return items
             for row in csv.DictReader(r.text.splitlines()):
@@ -2150,7 +2252,7 @@ def fetch_firms_south_asia_24h() -> list:
                 if conf_raw.isdigit() and int(conf_raw) < 50:
                     continue
                 frp = float(row.get("frp") or 0.0)
-                if frp < 1.5:
+                if frp < 2.0:
                     continue
                 bt_k = float(row.get(temp_col) or row.get("bright_ti4") or row.get("brightness") or 0.0)
                 temp_c = round(bt_k - 273.15, 1) if bt_k > 200 else None
@@ -2170,7 +2272,7 @@ def fetch_firms_south_asia_24h() -> list:
         return items
 
     all_rows = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         for res in pool.map(lambda f: pull_csv(*f), feeds):
             all_rows.extend(res)
 
@@ -2260,20 +2362,27 @@ def fetch_nasa_india_fires(bounds=None, firms_key: str = "", include_modis: bool
             item["resolved_state"] = st
             return item
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            enriched = list(pool.map(resolve_one, deduped[:12]))
+        top_items = deduped[:3]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            enriched_top = list(pool.map(resolve_one, top_items))
+        deduped = enriched_top + deduped[3:]
         if target_state:
             ts_low = target_state.strip().lower()
-            enriched = [
-                h for h in enriched
+            deduped = [
+                h for h in deduped
                 if not h.get("resolved_state") or ts_low in h["resolved_state"].lower()
             ]
-        deduped = enriched
 
     return deduped[:8]
 
 
+_GEO_CACHE = {}
+
+
 def geocode_india(query: str):
+    key = query.strip().lower()
+    if key in _GEO_CACHE:
+        return _GEO_CACHE[key]
     resp = requests.get(
         "https://nominatim.openstreetmap.org/search",
         params={
@@ -2282,18 +2391,18 @@ def geocode_india(query: str):
             "format": "jsonv2",
             "addressdetails": 1,
             "polygon_geojson": 1,
-            "polygon_threshold": 0.01,
-            "limit": 6,
+            "polygon_threshold": 0.025,
+            "limit": 5,
         },
         headers={"User-Agent": "AIThermalMappingProject/1.0"},
-        timeout=6,
+        timeout=4.5,
     )
     resp.raise_for_status()
     hits = resp.json()
     if not hits:
         raise ValueError(f"Location '{query}' was not found in India.")
 
-    q_low = query.strip().lower()
+    q_low = key
     rank_types = {"state": 6, "state_district": 5, "district": 5, "county": 4, "city": 4, "town": 3, "village": 3, "hamlet": 3}
 
     def score_hit(item):
@@ -2309,7 +2418,7 @@ def geocode_india(query: str):
     addr = h.get("address", {})
     atype = h.get("addresstype") or h.get("type") or ""
     target_state = (h.get("name") if atype == "state" else addr.get("state")) or ""
-    return {
+    res = {
         "display_name": h.get("display_name", query),
         "lat": float(h["lat"]),
         "lon": float(h["lon"]),
@@ -2318,6 +2427,8 @@ def geocode_india(query: str):
         "addresstype": atype,
         "geojson": h.get("geojson"),
     }
+    _GEO_CACHE[key] = res
+    return res
 
 
 def normalize_band(arr: np.ndarray, vmin: float, vmax: float) -> np.ndarray:
@@ -2503,83 +2614,93 @@ def index():
 
 @app.route("/api/register", methods=["POST"])
 def api_register():
-    p = request.get_json(force=True)
-    name = p.get("name", "").strip()
-    dept = p.get("department", "").strip()
-    phone = p.get("phone", "").strip()
-    email = p.get("email", "").strip().lower()
-    area = p.get("area", "India").strip() or "India"
-    role = p.get("designation", "").strip()
-    pw = p.get("password", "")
-
-    if not (name and dept and phone and email and len(pw) >= 4):
-        return jsonify({"error": "Please fill all required fields (password min 4 characters)."}), 400
-
-    now_ist = datetime.now(IST).strftime("%Y-%m-%d %I:%M %p IST")
-    pw_hash = generate_password_hash(pw)
     try:
-        with get_db() as conn:
-            cur = conn.execute(
-                """INSERT INTO users (name, department, phone, email, area, designation, password_hash, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (name, dept, phone, email, area, role, pw_hash, now_ist),
-            )
-            uid = cur.lastrowid
-            row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-    except sqlite3.IntegrityError:
-        return jsonify({"error": "An account with this email already exists. Please sign in instead."}), 400
+        p = request.get_json(force=True)
+        name = p.get("name", "").strip()
+        dept = p.get("department", "").strip()
+        phone = p.get("phone", "").strip()
+        email = p.get("email", "").strip().lower()
+        area = p.get("area", "India").strip() or "India"
+        role = p.get("designation", "").strip()
+        pw = p.get("password", "")
 
-    session.permanent = True
-    session["user_id"] = uid
-    session["user_profile"] = {
-        "name": row["name"], "department": row["department"], "phone": row["phone"],
-        "email": row["email"], "area": row["area"], "designation": row["designation"] or "",
-        "password_hash": row["password_hash"], "created_at": row["created_at"],
-    }
-    sites = load_metadata()
-    area_alerts = match_sites_for_user(row, sites)
-    if area_alerts:
-        dispatch_offline_alerts_async(area_alerts, only_user_id=uid)
-    resp = make_response(jsonify({"user": user_dict(row), "area_alerts": area_alerts}))
-    return attach_vault_cookie(resp, row)
+        if not (name and dept and phone and email and len(pw) >= 4):
+            return jsonify({"error": "Please fill all required fields (password min 4 characters)."}), 400
+
+        now_ist = datetime.now(IST).strftime("%Y-%m-%d %I:%M %p IST")
+        pw_hash = generate_password_hash(pw)
+        row = None
+        with get_db() as conn:
+            existing = conn.execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone()
+            if existing:
+                if check_password_hash(existing["password_hash"], pw):
+                    row = existing
+                else:
+                    return jsonify({"error": "An account with this email already exists. Click 'Back to Login' and enter your password."}), 400
+            else:
+                cur = conn.execute(
+                    """INSERT INTO users (name, department, phone, email, area, designation, password_hash, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (name, dept, phone, email, area, role, pw_hash, now_ist),
+                )
+                row = conn.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+
+        session.permanent = True
+        session["user_id"] = row["id"]
+        session["user_profile"] = {
+            "name": row["name"], "department": row["department"], "phone": row["phone"],
+            "email": row["email"], "area": row["area"], "designation": row["designation"] or "",
+            "password_hash": row["password_hash"], "created_at": row["created_at"],
+        }
+        sites = load_metadata()
+        area_alerts = match_sites_for_user(row, sites)
+        if area_alerts:
+            dispatch_offline_alerts_async(area_alerts, only_user_id=row["id"])
+        resp = make_response(jsonify({"user": user_dict(row), "area_alerts": area_alerts}))
+        return attach_vault_cookie(resp, row)
+    except Exception as e:
+        return jsonify({"error": f"Could not save user details: {e}"}), 500
 
 
 @app.route("/api/login", methods=["POST"])
 def api_login():
-    p = request.get_json(force=True)
-    ident = p.get("identifier", "").strip()
-    ident_low = ident.lower()
-    pw = p.get("password", "")
+    try:
+        p = request.get_json(force=True)
+        ident = p.get("identifier", "").strip()
+        ident_low = ident.lower()
+        pw = p.get("password", "")
 
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM users WHERE lower(name)=? OR lower(email)=? OR phone=?",
-            (ident_low, ident_low, ident),
-        ).fetchone()
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE lower(name)=? OR lower(email)=? OR phone=?",
+                (ident_low, ident_low, ident),
+            ).fetchone()
 
-    if not row:
-        for acc in read_vault_accounts():
-            if ident_low in (acc.get("name", "").lower(), acc.get("email", "").lower()) or ident == acc.get("phone", ""):
-                if check_password_hash(acc.get("password_hash", ""), pw):
-                    row = upsert_user_from_dict(acc)
-                    break
+        if not row:
+            for acc in read_vault_accounts():
+                if ident_low in (acc.get("name", "").lower(), acc.get("email", "").lower()) or ident == acc.get("phone", ""):
+                    if check_password_hash(acc.get("password_hash", ""), pw):
+                        row = upsert_user_from_dict(acc)
+                        break
 
-    if not row or not check_password_hash(row["password_hash"], pw):
-        return jsonify({"error": "Invalid name/email/phone or password."}), 401
+        if not row or not check_password_hash(row["password_hash"], pw):
+            return jsonify({"error": "Invalid name/email/phone or password."}), 401
 
-    session.permanent = True
-    session["user_id"] = row["id"]
-    session["user_profile"] = {
-        "name": row["name"], "department": row["department"], "phone": row["phone"],
-        "email": row["email"], "area": row["area"], "designation": row["designation"] or "",
-        "password_hash": row["password_hash"], "created_at": row["created_at"],
-    }
-    sites = load_metadata()
-    area_alerts = match_sites_for_user(row, sites)
-    if area_alerts:
-        dispatch_offline_alerts_async(area_alerts, only_user_id=row["id"])
-    resp = make_response(jsonify({"user": user_dict(row), "area_alerts": area_alerts}))
-    return attach_vault_cookie(resp, row)
+        session.permanent = True
+        session["user_id"] = row["id"]
+        session["user_profile"] = {
+            "name": row["name"], "department": row["department"], "phone": row["phone"],
+            "email": row["email"], "area": row["area"], "designation": row["designation"] or "",
+            "password_hash": row["password_hash"], "created_at": row["created_at"],
+        }
+        sites = load_metadata()
+        area_alerts = match_sites_for_user(row, sites)
+        if area_alerts:
+            dispatch_offline_alerts_async(area_alerts, only_user_id=row["id"])
+        resp = make_response(jsonify({"user": user_dict(row), "area_alerts": area_alerts}))
+        return attach_vault_cookie(resp, row)
+    except Exception as e:
+        return jsonify({"error": f"Login error: {e}"}), 500
 
 
 @app.route("/api/my_area_alerts")
@@ -2661,7 +2782,7 @@ def api_sites():
 
 @app.route("/api/live_india_fires")
 def api_live_fires():
-    return jsonify(fetch_nasa_india_fires(include_modis=False, enrich_places=True))
+    return jsonify(fetch_nasa_india_fires(include_modis=False, enrich_places=False))
 
 
 def site_matches_geo(site: dict, geo: dict) -> bool:
@@ -2728,14 +2849,13 @@ def api_search_live():
         if scanned_site:
             all_records.insert(0, scanned_site)
             matched_ids.insert(0, scanned_site["id"])
-            with open(METADATA_JSON, "w", encoding="utf-8") as f:
-                json.dump(all_records, f, indent=2)
+            save_metadata(all_records)
             if scanned_site.get("is_big_alert"):
                 dispatch_offline_alerts_async([scanned_site])
         elif live_hotspots:
             live_alert_sites = []
             for h in live_hotspots[:3]:
-                if h.get("frp", 0) >= 8.0:
+                if h.get("frp", 0) >= 12.0 or (h.get("temp_c") or 0) >= 50.0:
                     loc_str = h.get("place") or f"{h['lat']:.4f} N, {h['lon']:.4f} E"
                     live_alert_sites.append({
                         "id": f"firms_{round(h['lat'], 3)}_{round(h['lon'], 3)}",
@@ -2745,6 +2865,7 @@ def api_search_live():
                         "max_temp_c": h.get("temp_c") or "--",
                         "status_text": f"Big Alert — {h['title']} ({h['source']}, {h['date']})",
                         "is_big_alert": True,
+                        "is_present_massive": True,
                     })
             if live_alert_sites:
                 dispatch_offline_alerts_async(live_alert_sites)
@@ -2766,6 +2887,7 @@ def api_search_live():
 os.makedirs(BASE_DIR, exist_ok=True)
 init_db()
 if not app.debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+    threading.Thread(target=fetch_firms_south_asia_24h, daemon=True).start()
     threading.Thread(target=offline_monitor_loop, daemon=True).start()
 
 if __name__ == "__main__":
