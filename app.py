@@ -1,5 +1,6 @@
 import csv
 import json
+import math
 import os
 import re
 import smtplib
@@ -20,7 +21,8 @@ import matplotlib.pyplot as plt
 from PIL import Image
 from pyproj import Transformer
 from rasterio.enums import Resampling
-from flask import Flask, jsonify, render_template_string, request, send_from_directory, session
+from flask import Flask, jsonify, make_response, render_template_string, request, send_from_directory, session
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
 
 try:
@@ -33,6 +35,8 @@ except Exception:
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "ai-thermal-mapping-secret-2026")
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 BASE_DIR = "dataset"
 DB_PATH = "users.db"
@@ -40,6 +44,7 @@ METADATA_JSON = os.path.join(BASE_DIR, "metadata.json")
 METADATA_CSV = os.path.join(BASE_DIR, "metadata.csv")
 MODEL_PATH = "thermal_cnn.pth"
 IST = timezone(timedelta(hours=5, minutes=30))
+VAULT_COOKIE = "atm_vault"
 
 # Optional Real Email (Gmail SMTP) & SMS (Twilio) credentials for offline alerts
 SMTP_EMAIL = os.environ.get("SMTP_EMAIL", "")
@@ -76,10 +81,10 @@ def get_cnn_model():
     return _CNN_MODEL
 
 
-# ==================== SQLITE DATABASE & OFFLINE ALERTS ====================
+# ==================== SQLITE DATABASE, PERSISTENT VAULT & OFFLINE ALERTS ====================
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -113,6 +118,70 @@ def init_db():
                 created_at TEXT NOT NULL
             )
         """)
+
+
+def _vault_serializer():
+    return URLSafeTimedSerializer(app.secret_key, salt="atm-user-vault-v1")
+
+
+def read_vault_accounts() -> list:
+    raw = request.cookies.get(VAULT_COOKIE, "")
+    if not raw:
+        return []
+    try:
+        data = _vault_serializer().loads(raw, max_age=365 * 24 * 3600)
+        return data if isinstance(data, list) else []
+    except (BadSignature, SignatureExpired, Exception):
+        return []
+
+
+def attach_vault_cookie(resp, row):
+    if not row:
+        return resp
+    accounts = read_vault_accounts()
+    email_low = (row["email"] or "").lower()
+    accounts = [a for a in accounts if (a.get("email") or "").lower() != email_low]
+    accounts.insert(0, {
+        "name": row["name"],
+        "department": row["department"],
+        "phone": row["phone"],
+        "email": row["email"],
+        "area": row["area"],
+        "designation": row["designation"] or "",
+        "password_hash": row["password_hash"],
+        "created_at": row["created_at"],
+    })
+    token = _vault_serializer().dumps(accounts[:5])
+    resp.set_cookie(
+        VAULT_COOKIE,
+        token,
+        max_age=365 * 24 * 3600,
+        httponly=True,
+        samesite="Lax",
+        path="/",
+    )
+    return resp
+
+
+def upsert_user_from_dict(acc: dict):
+    now_ist = acc.get("created_at") or datetime.now(IST).strftime("%Y-%m-%d %I:%M %p IST")
+    email = (acc.get("email") or "").strip().lower()
+    if not email:
+        return None
+    with get_db() as conn:
+        existing = conn.execute("SELECT * FROM users WHERE lower(email)=?", (email,)).fetchone()
+        if existing:
+            return existing
+        cur = conn.execute(
+            """INSERT INTO users (name, department, phone, email, area, designation, password_hash, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                acc["name"], acc["department"], acc["phone"], email,
+                acc.get("area") or "India", acc.get("designation", ""),
+                acc["password_hash"], now_ist,
+            ),
+        )
+        return conn.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
 
 
 def user_dict(row):
@@ -230,15 +299,43 @@ def dispatch_offline_alerts_for_sites(sites: list, only_user_id=None):
                 print(f"[OFFLINE ALERT] -> {u['name']} ({u['phone']} / {u['email']}) | {s['exact_location']}", flush=True)
 
 
+def dispatch_offline_alerts_async(sites: list, only_user_id=None):
+    threading.Thread(
+        target=dispatch_offline_alerts_for_sites,
+        args=(list(sites), only_user_id),
+        daemon=True,
+    ).start()
+
+
+def build_live_firms_alert_sites(limit: int = 6) -> list:
+    live_sites = []
+    for h in fetch_firms_south_asia_24h()[:limit]:
+        if h.get("frp", 0) < 8.0:
+            continue
+        place_str, state_name = quick_village_and_state(h["lat"], h["lon"])
+        exact_loc = place_str or f"{h['lat']:.4f} N, {h['lon']:.4f} E, India"
+        live_sites.append({
+            "id": f"firms_{round(h['lat'], 3)}_{round(h['lon'], 3)}",
+            "category": "Unusual Fire",
+            "state": state_name or "India",
+            "name": exact_loc.split(",")[0],
+            "exact_location": exact_loc,
+            "max_temp_c": h.get("temp_c") or "--",
+            "is_big_alert": True,
+            "status_text": f"Big Alert — {h['title']} ({h['source']}, {h['date']})",
+        })
+    return live_sites
+
+
 def offline_monitor_loop():
     while True:
         try:
-            sites = load_metadata()
+            sites = load_metadata() + build_live_firms_alert_sites(limit=6)
             if sites:
                 dispatch_offline_alerts_for_sites(sites)
         except Exception:
             pass
-        time.sleep(180)
+        time.sleep(60)
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -580,6 +677,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <!-- STEP 1: SIMPLE LOGIN (Name / Email / Phone + Password) -->
       <div class="auth-subview active" id="viewLogin">
+        <p style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;">Signed up once? Log in anytime below with your name, email, or mobile number.</p>
         <form id="loginForm" class="form-grid">
           <div class="field">
             <label>Name (or Registered Email / Phone)</label>
@@ -873,10 +971,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     let globalMode = "detected";
     let currentPage = "home";
     let pageHistory = [];
-    let map = null, markersLayer = null, regionLayer = null;
+    let map = null, markersLayer = null, regionLayer = null, villagesLayer = null;
     let tempChartObj = null, pieChartObj = null, spikeChartObj = null;
-    let alarmAudioCtx = null, alarmInterval = null, livePollInterval = null;
+    let alarmAudioCtx = null, alarmInterval = null, livePollInterval = null, villageFetchTimer = null;
     let knownAlertIds = new Set();
+    let matchedSiteIds = null;
 
     const PAGE_META = {
       home: ["AI Thermal Mapping — Live India Map", "Search any Indian location to view satellite thermal hotspots and live heat alerts"],
@@ -981,9 +1080,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         startContinuousAlarm(areaAlerts, user);
       }
 
-      // Live alerting poll every 45 seconds for newly detected regional emergencies
+      // Live alerting poll every 15 seconds for newly detected regional emergencies
       if (livePollInterval) clearInterval(livePollInterval);
-      livePollInterval = setInterval(checkLiveAreaAlerts, 45000);
+      livePollInterval = setInterval(checkLiveAreaAlerts, 15000);
     }
 
     async function checkLiveAreaAlerts() {
@@ -1126,11 +1225,50 @@ HTML_PAGE = r"""<!DOCTYPE html>
         "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
         { maxZoom: 19, attribution: "&copy; OpenStreetMap" }
       );
+      villagesLayer = L.layerGroup().addTo(map);
       satellite.addTo(map);
       labels.addTo(map);
-      L.control.layers({ "Satellite Map": satellite, "Street Map": street }, { "Place Labels": labels }).addTo(map);
+      L.control.layers(
+        { "Satellite Map": satellite, "Street Map (All Villages)": street },
+        { "Place Labels": labels, "Small Villages & Towns": villagesLayer }
+      ).addTo(map);
       regionLayer = L.layerGroup().addTo(map);
       markersLayer = L.layerGroup().addTo(map);
+      map.on("moveend", () => {
+        clearTimeout(villageFetchTimer);
+        villageFetchTimer = setTimeout(fetchVisibleVillages, 450);
+      });
+    }
+
+    async function fetchVisibleVillages() {
+      if (!map || !villagesLayer) return;
+      if (map.getZoom() < 9) {
+        villagesLayer.clearLayers();
+        return;
+      }
+      const b = map.getBounds();
+      try {
+        const res = await fetch(`/api/villages?south=${b.getSouth().toFixed(4)}&north=${b.getNorth().toFixed(4)}&west=${b.getWest().toFixed(4)}&east=${b.getEast().toFixed(4)}`);
+        if (!res.ok) return;
+        const places = await res.json();
+        villagesLayer.clearLayers();
+        places.forEach(v => {
+          const dot = L.circleMarker([v.lat, v.lon], {
+            radius: 3.5,
+            fillColor: "#FEF3C7",
+            color: "#78350F",
+            weight: 1.2,
+            fillOpacity: 0.9
+          });
+          dot.bindTooltip(`${v.name} (${v.type})`, {
+            permanent: map.getZoom() >= 11,
+            direction: "top",
+            offset: [0, -4]
+          });
+          dot.bindPopup(`<b>${v.name}</b><br/>Type: ${v.type}<br/>Coords: ${v.lat.toFixed(4)}, ${v.lon.toFixed(4)}`);
+          dot.addTo(villagesLayer);
+        });
+      } catch (e) {}
     }
 
     function matchesFilter(site, f) {
@@ -1144,18 +1282,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return allSites.filter(s => {
         const matchF = matchesFilter(s, activeFilter);
         const matchText = !q || `${s.name} ${s.exact_location} ${s.state} ${s.category} ${s.status_text}`.toLowerCase().includes(q);
-        const matchBounds = !activeBounds || (
-          s.lat >= activeBounds[0] && s.lat <= activeBounds[1] &&
-          s.lon >= activeBounds[2] && s.lon <= activeBounds[3]
-        );
-        return matchF && matchText && matchBounds;
+        let matchRegion = true;
+        if (matchedSiteIds !== null) {
+          matchRegion = matchedSiteIds.has(s.id);
+        } else if (activeBounds) {
+          matchRegion = (
+            s.lat >= activeBounds[0] && s.lat <= activeBounds[1] &&
+            s.lon >= activeBounds[2] && s.lon <= activeBounds[3]
+          );
+        }
+        return matchF && matchText && matchRegion;
       });
     }
 
     function resetRegionFilter() {
       activeBounds = null;
       lastSearchedGeo = null;
+      matchedSiteIds = null;
       if (regionLayer) regionLayer.clearLayers();
+      if (villagesLayer) villagesLayer.clearLayers();
       if (map) map.setView([22.5, 79.5], 5);
       document.getElementById("locQuery").value = "";
       document.getElementById("searchBox").value = "";
@@ -1451,23 +1596,46 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
         lastSearchedGeo = data;
         activeBounds = data.bounds;
+        matchedSiteIds = new Set(data.matched_site_ids || []);
         updateBackButton();
         regionLayer.clearLayers();
-        L.rectangle([[activeBounds[0], activeBounds[2]], [activeBounds[1], activeBounds[3]]], {
-          color: "#960909", weight: 2, fillOpacity: 0.05, dashArray: "6, 6"
-        }).addTo(regionLayer);
-        map.fitBounds([[activeBounds[0], activeBounds[2]], [activeBounds[1], activeBounds[3]]]);
+        if (data.geojson) {
+          const gLayer = L.geoJSON(data.geojson, {
+            style: { color: "#960909", weight: 2.5, fillOpacity: 0.05, dashArray: "6, 6" }
+          }).addTo(regionLayer);
+          map.fitBounds(gLayer.getBounds());
+        } else {
+          L.rectangle([[activeBounds[0], activeBounds[2]], [activeBounds[1], activeBounds[3]]], {
+            color: "#960909", weight: 2, fillOpacity: 0.05, dashArray: "6, 6"
+          }).addTo(regionLayer);
+          map.fitBounds([[activeBounds[0], activeBounds[2]], [activeBounds[1], activeBounds[3]]]);
+        }
 
         liveHotspots = data.live_hotspots || [];
         if (data.scanned_site) {
           allSites.unshift(data.scanned_site);
+          matchedSiteIds.add(data.scanned_site.id);
           if (data.scanned_site.is_big_alert && currentUser) {
             knownAlertIds.add(data.scanned_site.id);
             startContinuousAlarm([data.scanned_site], currentUser);
           }
+        } else if (liveHotspots.length > 0 && currentUser) {
+          const liveAlertCards = liveHotspots.slice(0, 3).map((h, i) => ({
+            id: `live_hp_${h.lat}_${h.lon}_${i}`,
+            category: "Unusual Fire",
+            exact_location: h.place || `${h.lat.toFixed(4)} N, ${h.lon.toFixed(4)} E`,
+            status_text: `Big Alert — ${h.title} (${h.source}, ${h.date})`,
+            max_temp_c: h.temp_c || "--"
+          }));
+          const unseen = liveAlertCards.filter(a => !knownAlertIds.has(a.id));
+          if (unseen.length > 0) {
+            unseen.forEach(a => knownAlertIds.add(a.id));
+            startContinuousAlarm(unseen, currentUser);
+          }
         }
         renderPills();
         renderAll();
+        fetchVisibleVillages();
 
         const regionalSites = getFilteredSites();
         if (liveHotspots.length === 0 && regionalSites.length === 0 && !data.scanned_site) {
@@ -1507,6 +1675,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (!res.ok) throw new Error(data.error || "Scan failed");
         if (data.scanned_site) {
           allSites.unshift(data.scanned_site);
+          if (matchedSiteIds !== null) matchedSiteIds.add(data.scanned_site.id);
           document.getElementById("noHeatBanner").classList.remove("show");
           renderPills();
           renderAll();
@@ -1561,22 +1730,66 @@ def compute_alert_and_status(category: str, t_mean: float, t_max: float, t_std: 
     return False, f"No Big Alert — Usual ongoing industrial heat (+{delta_t}°C steady routine operation)", z_score
 
 
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+_REV_GEO_CACHE = {}
+
+
+def quick_village_and_state(lat: float, lon: float) -> tuple:
+    ckey = (round(lat, 3), round(lon, 3))
+    if ckey in _REV_GEO_CACHE:
+        return _REV_GEO_CACHE[ckey]
+    place_str, state_name = "", ""
+    try:
+        r = requests.get(
+            "https://nominatim.openstreetmap.org/reverse",
+            params={"lat": lat, "lon": lon, "zoom": 18, "format": "jsonv2", "addressdetails": 1},
+            headers={"User-Agent": "AIThermalMappingProject/1.0"},
+            timeout=3.5,
+        )
+        if r.ok:
+            addr = r.json().get("address", {})
+            state_name = addr.get("state", "")
+            parts = []
+            for k in (
+                "isolated_dwelling", "hamlet", "village", "locality",
+                "quarter", "neighbourhood", "suburb", "town", "city",
+                "county", "state_district", "state",
+            ):
+                val = addr.get(k)
+                if val and val not in parts:
+                    parts.append(val)
+            place_str = ", ".join(parts)
+    except Exception:
+        pass
+    _REV_GEO_CACHE[ckey] = (place_str, state_name)
+    return place_str, state_name
+
+
 def resolve_exact_location(lat: float, lon: float, category: str, fallback_name: str, fallback_state: str, ndvi_mean: float = 0.2) -> tuple:
     def rev_geo():
         try:
             r = requests.get(
                 "https://nominatim.openstreetmap.org/reverse",
-                params={"lat": lat, "lon": lon, "zoom": 15, "format": "jsonv2", "addressdetails": 1},
+                params={"lat": lat, "lon": lon, "zoom": 18, "format": "jsonv2", "addressdetails": 1},
                 headers={"User-Agent": "AIThermalMappingProject/1.0"},
-                timeout=3.5,
+                timeout=4.0,
             )
             if r.ok:
                 addr = r.json().get("address", {})
                 candidates = [
                     addr.get("industrial"), addr.get("forest"), addr.get("park"),
-                    addr.get("hamlet"), addr.get("village"), addr.get("suburb"),
-                    addr.get("neighbourhood"), addr.get("town") or addr.get("city"),
-                    addr.get("state_district") or addr.get("county"), addr.get("state"),
+                    addr.get("isolated_dwelling"), addr.get("hamlet"), addr.get("village"),
+                    addr.get("locality"), addr.get("quarter"), addr.get("neighbourhood"),
+                    addr.get("suburb"), addr.get("town") or addr.get("city"),
+                    addr.get("county"), addr.get("state_district"), addr.get("state"),
                 ]
                 seen = []
                 for c in candidates:
@@ -1588,23 +1801,25 @@ def resolve_exact_location(lat: float, lon: float, category: str, fallback_name:
         return []
 
     def query_overpass():
-        ind_names, forest_names = [], []
+        ind_names, forest_names, village_names = [], [], []
         try:
             ov_query = f"""
             [out:json][timeout:4];
             (
-              nwr(around:4000,{lat},{lon})["industrial"];
-              nwr(around:4000,{lat},{lon})["man_made"="works"];
-              nwr(around:4000,{lat},{lon})["power"="plant"];
-              nwr(around:4000,{lat},{lon})["landuse"="industrial"];
-              nwr(around:4000,{lat},{lon})["landuse"="forest"];
-              nwr(around:4000,{lat},{lon})["boundary"~"national_park|protected_area"];
-              nwr(around:4000,{lat},{lon})["natural"="wood"];
+              nwr(around:5000,{lat},{lon})["industrial"];
+              nwr(around:5000,{lat},{lon})["man_made"="works"];
+              nwr(around:5000,{lat},{lon})["power"="plant"];
+              nwr(around:5000,{lat},{lon})["landuse"="industrial"];
+              nwr(around:5000,{lat},{lon})["landuse"="forest"];
+              nwr(around:5000,{lat},{lon})["boundary"~"national_park|protected_area"];
+              nwr(around:5000,{lat},{lon})["natural"="wood"];
+              nwr(around:6000,{lat},{lon})["place"~"village|hamlet|isolated_dwelling|locality|neighbourhood|suburb"];
             );
-            out tags center 10;
+            out tags center 20;
             """
             ov = requests.post("https://overpass-api.de/api/interpreter", data={"data": ov_query}, timeout=4.5)
             if ov.ok:
+                villages_dist = []
                 for el in ov.json().get("elements", []):
                     tags = el.get("tags", {})
                     if any(k in tags for k in ("industrial", "man_made", "power")) or tags.get("landuse") == "industrial":
@@ -1612,15 +1827,29 @@ def resolve_exact_location(lat: float, lon: float, category: str, fallback_name:
                             ind_names.append(tags["name"])
                     if tags.get("landuse") == "forest" or tags.get("boundary") or tags.get("natural") == "wood":
                         forest_names.append(tags.get("name") or "Forest Reserve")
+                    if tags.get("place") in ("village", "hamlet", "isolated_dwelling", "locality", "neighbourhood", "suburb") and tags.get("name"):
+                        elat = el.get("lat") or (el.get("center") or {}).get("lat")
+                        elon = el.get("lon") or (el.get("center") or {}).get("lon")
+                        dist = haversine_km(lat, lon, float(elat), float(elon)) if (elat and elon) else 9.9
+                        villages_dist.append((dist, tags["name"]))
+                villages_dist.sort(key=lambda x: x[0])
+                for d, vname in villages_dist:
+                    if vname not in village_names:
+                        village_names.append(vname)
         except Exception:
             pass
-        return ind_names, forest_names
+        return ind_names, forest_names, village_names
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_geo = pool.submit(rev_geo)
         f_ov = pool.submit(query_overpass)
         address_parts = f_geo.result()
-        ind_names, forest_names = f_ov.result()
+        ind_names, forest_names, village_names = f_ov.result()
+
+    if village_names:
+        for vn in reversed(village_names[:2]):
+            if vn.lower() not in ", ".join(address_parts).lower():
+                address_parts.insert(0, f"Near {vn} Village")
 
     base_place = ", ".join(address_parts) if address_parts else f"{fallback_name}, {fallback_state}"
     if category == "Industrial Fire":
@@ -1843,7 +2072,116 @@ def scan_modis_hotspots(bounds, max_points: int = 5) -> list:
     return hotspots
 
 
-def fetch_nasa_india_fires(bounds=None, firms_key: str = "", include_modis: bool = True) -> list:
+_FIRMS_CACHE = {"ts": 0.0, "rows": []}
+
+
+def _point_in_ring(lon: float, lat: float, ring: list) -> bool:
+    inside = False
+    n = len(ring)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = ring[i][0], ring[i][1]
+        xj, yj = ring[j][0], ring[j][1]
+        if ((yi > lat) != (yj > lat)) and (lon < (xj - xi) * (lat - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def point_in_geojson(lat: float, lon: float, geojson) -> bool:
+    if not geojson or not isinstance(geojson, dict):
+        return True
+    gtype = geojson.get("type")
+    coords = geojson.get("coordinates")
+    if not coords:
+        return True
+    if gtype == "Polygon":
+        if not _point_in_ring(lon, lat, coords[0]):
+            return False
+        for hole in coords[1:]:
+            if _point_in_ring(lon, lat, hole):
+                return False
+        return True
+    if gtype == "MultiPolygon":
+        for poly in coords:
+            if poly and _point_in_ring(lon, lat, poly[0]):
+                if not any(_point_in_ring(lon, lat, hole) for hole in poly[1:]):
+                    return True
+        return False
+    return True
+
+
+def _format_acq_ist(acq_date: str, acq_time: str) -> str:
+    try:
+        t_pad = str(acq_time or "0000").zfill(4)
+        dt_utc = datetime.strptime(f"{acq_date} {t_pad}", "%Y-%m-%d %H%M").replace(tzinfo=timezone.utc)
+        return dt_utc.astimezone(IST).strftime("%Y-%m-%d %I:%M %p IST")
+    except Exception:
+        return acq_date or "Live"
+
+
+def fetch_firms_south_asia_24h() -> list:
+    now = time.time()
+    if _FIRMS_CACHE["rows"] and (now - _FIRMS_CACHE["ts"]) < 600:
+        return _FIRMS_CACHE["rows"]
+
+    feeds = [
+        ("NOAA-20 VIIRS 375m", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_South_Asia_24h.csv", "bright_ti4"),
+        ("NOAA-21 VIIRS 375m", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-21-viirs-c2/csv/J2_VIIRS_C2_South_Asia_24h.csv", "bright_ti4"),
+        ("MODIS C6.1 1km", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/modis-c6.1/csv/MODIS_C6_1_South_Asia_24h.csv", "brightness"),
+    ]
+
+    def pull_csv(label, url, temp_col):
+        items = []
+        try:
+            r = requests.get(url, headers={"User-Agent": "AIThermalMappingProject/1.0"}, timeout=6)
+            if not (r.ok and "latitude" in r.text):
+                return items
+            for row in csv.DictReader(r.text.splitlines()):
+                lat = float(row["latitude"])
+                lon = float(row["longitude"])
+                if not (6.0 <= lat <= 37.5 and 68.0 <= lon <= 97.5):
+                    continue
+                conf_raw = str(row.get("confidence", "")).strip().lower()
+                if conf_raw in ("l", "low"):
+                    continue
+                if conf_raw.isdigit() and int(conf_raw) < 50:
+                    continue
+                frp = float(row.get("frp") or 0.0)
+                if frp < 1.5:
+                    continue
+                bt_k = float(row.get(temp_col) or row.get("bright_ti4") or row.get("brightness") or 0.0)
+                temp_c = round(bt_k - 273.15, 1) if bt_k > 200 else None
+                items.append({
+                    "title": f"{label} Active Fire (FRP {frp:.1f} MW{f', {temp_c}°C' if temp_c else ''})",
+                    "lat": lat,
+                    "lon": lon,
+                    "frp": frp,
+                    "temp_c": temp_c,
+                    "confidence": conf_raw.upper() or "HIGH",
+                    "date": _format_acq_ist(row.get("acq_date", ""), row.get("acq_time", "")),
+                    "source": label,
+                    "place": "",
+                })
+        except Exception:
+            pass
+        return items
+
+    all_rows = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for res in pool.map(lambda f: pull_csv(*f), feeds):
+            all_rows.extend(res)
+
+    all_rows.sort(key=lambda x: x["frp"], reverse=True)
+    if all_rows:
+        _FIRMS_CACHE["ts"] = now
+        _FIRMS_CACHE["rows"] = all_rows
+    return all_rows
+
+
+def fetch_nasa_india_fires(bounds=None, firms_key: str = "", include_modis: bool = False, geojson=None, target_state: str = "", enrich_places: bool = False) -> list:
     south, north, west, east = bounds if bounds else (6.0, 37.5, 68.0, 97.5)
 
     def get_eonet():
@@ -1855,51 +2193,98 @@ def fetch_nasa_india_fires(bounds=None, firms_key: str = "", include_modis: bool
                     geos = ev.get("geometry", [])
                     if geos and len(geos[-1].get("coordinates", [])) >= 2:
                         lon, lat = float(geos[-1]["coordinates"][0]), float(geos[-1]["coordinates"][1])
-                        if south <= lat <= north and west <= lon <= east:
-                            found.append({"title": ev.get("title", "Active Wildfire"), "lat": lat, "lon": lon, "date": str(geos[-1].get("date", ""))[:10], "source": "NASA EONET Live", "place": ""})
+                        if south <= lat <= north and west <= lon <= east and point_in_geojson(lat, lon, geojson):
+                            found.append({
+                                "title": ev.get("title", "Active Wildfire"),
+                                "lat": lat, "lon": lon, "frp": 50.0, "temp_c": None,
+                                "date": str(geos[-1].get("date", ""))[:10],
+                                "source": "NASA EONET Live", "place": "",
+                            })
         except Exception:
             pass
         return found
 
-    def get_firms():
+    def get_firms_keyed():
         found = []
         if not firms_key:
             return found
-        seen_clusters = set()
         try:
             area = f"{west:.2f},{south:.2f},{east:.2f},{north:.2f}"
-            r = requests.get(f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{firms_key}/VIIRS_SNPP_NRT/{area}/2", timeout=5)
-            if r.ok and "latitude" in r.text:
-                for row in csv.DictReader(r.text.strip().splitlines()[:40]):
-                    lat, lon = float(row["latitude"]), float(row["longitude"])
-                    cluster_key = (round(lat / 0.15), round(lon / 0.15))
-                    if cluster_key in seen_clusters:
-                        continue
-                    seen_clusters.add(cluster_key)
-                    found.append({"title": f"VIIRS Hotspot (FRP {row.get('frp', '?')} MW)", "lat": lat, "lon": lon, "date": row.get("acq_date", "Live"), "source": "NASA FIRMS VIIRS", "place": ""})
+            for product in ("VIIRS_NOAA20_NRT", "VIIRS_NOAA21_NRT"):
+                r = requests.get(f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{firms_key}/{product}/{area}/2", timeout=5)
+                if r.ok and "latitude" in r.text:
+                    for row in csv.DictReader(r.text.strip().splitlines()[:40]):
+                        conf = str(row.get("confidence", "")).strip().lower()
+                        if conf in ("l", "low"):
+                            continue
+                        lat, lon = float(row["latitude"]), float(row["longitude"])
+                        if not point_in_geojson(lat, lon, geojson):
+                            continue
+                        frp = float(row.get("frp") or 0.0)
+                        found.append({
+                            "title": f"VIIRS Hotspot (FRP {frp:.1f} MW)",
+                            "lat": lat, "lon": lon, "frp": frp, "temp_c": None,
+                            "date": _format_acq_ist(row.get("acq_date", ""), row.get("acq_time", "")),
+                            "source": f"NASA FIRMS {product}", "place": "",
+                        })
         except Exception:
             pass
         return found
 
     with ThreadPoolExecutor(max_workers=3) as pool:
+        f_firms_24 = pool.submit(fetch_firms_south_asia_24h)
         f_eo = pool.submit(get_eonet)
-        f_fm = pool.submit(get_firms)
-        f_mod = pool.submit(scan_modis_hotspots, bounds) if (bounds is not None and include_modis) else None
-        fires = f_eo.result() + f_fm.result() + (f_mod.result() if f_mod else [])
+        f_fm = pool.submit(get_firms_keyed)
+        firms_24 = [
+            dict(r) for r in f_firms_24.result()
+            if south <= r["lat"] <= north and west <= r["lon"] <= east and point_in_geojson(r["lat"], r["lon"], geojson)
+        ]
+        fires = f_fm.result() + firms_24 + f_eo.result()
+
+    if not fires and bounds is not None and include_modis:
+        fires = scan_modis_hotspots(bounds)
 
     deduped, seen = [], set()
     for f in fires:
-        key = (round(f["lat"] / 0.15), round(f["lon"] / 0.15))
+        key = (round(f["lat"] / 0.12), round(f["lon"] / 0.12))
         if key not in seen:
             seen.add(key)
             deduped.append(f)
+        if len(deduped) >= 16:
+            break
+
+    if enrich_places and deduped:
+        def resolve_one(item):
+            p_str, st = quick_village_and_state(item["lat"], item["lon"])
+            item["place"] = p_str
+            item["resolved_state"] = st
+            return item
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            enriched = list(pool.map(resolve_one, deduped[:12]))
+        if target_state:
+            ts_low = target_state.strip().lower()
+            enriched = [
+                h for h in enriched
+                if not h.get("resolved_state") or ts_low in h["resolved_state"].lower()
+            ]
+        deduped = enriched
+
     return deduped[:8]
 
 
 def geocode_india(query: str):
     resp = requests.get(
         "https://nominatim.openstreetmap.org/search",
-        params={"q": f"{query}, India", "countrycodes": "in", "format": "json", "limit": 1},
+        params={
+            "q": f"{query}, India",
+            "countrycodes": "in",
+            "format": "jsonv2",
+            "addressdetails": 1,
+            "polygon_geojson": 1,
+            "polygon_threshold": 0.01,
+            "limit": 6,
+        },
         headers={"User-Agent": "AIThermalMappingProject/1.0"},
         timeout=6,
     )
@@ -1907,9 +2292,32 @@ def geocode_india(query: str):
     hits = resp.json()
     if not hits:
         raise ValueError(f"Location '{query}' was not found in India.")
+
+    q_low = query.strip().lower()
+    rank_types = {"state": 6, "state_district": 5, "district": 5, "county": 4, "city": 4, "town": 3, "village": 3, "hamlet": 3}
+
+    def score_hit(item):
+        atype = item.get("addresstype") or item.get("type") or ""
+        name_low = (item.get("name") or "").lower()
+        exact_bonus = 10 if name_low == q_low else (5 if q_low in name_low else 0)
+        boundary_bonus = 4 if item.get("category") == "boundary" else 0
+        return exact_bonus + boundary_bonus + rank_types.get(atype, 1)
+
+    hits.sort(key=score_hit, reverse=True)
     h = hits[0]
     south, north, west, east = [float(x) for x in h["boundingbox"]]
-    return {"display_name": h.get("display_name", query), "lat": float(h["lat"]), "lon": float(h["lon"]), "bounds": [south, north, west, east]}
+    addr = h.get("address", {})
+    atype = h.get("addresstype") or h.get("type") or ""
+    target_state = (h.get("name") if atype == "state" else addr.get("state")) or ""
+    return {
+        "display_name": h.get("display_name", query),
+        "lat": float(h["lat"]),
+        "lon": float(h["lon"]),
+        "bounds": [south, north, west, east],
+        "target_state": target_state,
+        "addresstype": atype,
+        "geojson": h.get("geojson"),
+    }
 
 
 def normalize_band(arr: np.ndarray, vmin: float, vmax: float) -> np.ndarray:
@@ -2000,8 +2408,8 @@ def live_scan_site(name: str, state: str, lat: float, lon: float) -> dict:
     plt.close()
 
     temp_on_s2 = thermal_da.copy(data=temp_c).rio.reproject_match(b12_da, resampling=Resampling.bilinear).values
-    swir_fire_mask = (swir2 > 0.38) & (swir2 > swir1 * 1.08)
-    hotspot_mask = (temp_on_s2 >= (t_mean + 2.0 * t_std)) | swir_fire_mask
+    swir_fire_mask = (swir2 > 0.35) & (swir2 > swir1 * 1.10)
+    hotspot_mask = (temp_on_s2 >= max(t_mean + 2.3 * t_std, 38.0)) | swir_fire_mask
     hotspot_pct = round(float(100.0 * np.nanmean(hotspot_mask)), 2)
 
     overlay_rgb = rgb_img.copy()
@@ -2071,13 +2479,23 @@ def live_scan_site(name: str, state: str, lat: float, lon: float) -> dict:
 
 # ==================== FLASK ROUTES ====================
 
+@app.route("/health")
+def health():
+    return jsonify({"ok": True})
+
+
 @app.route("/")
 def index():
     user = None
     uid = session.get("user_id")
-    if uid:
+    prof = session.get("user_profile")
+    if uid or prof:
         with get_db() as conn:
-            row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone() if uid else None
+            if prof and (not row or (row["email"] or "").lower() != (prof.get("email") or "").lower()):
+                row = upsert_user_from_dict(prof)
+                if row:
+                    session["user_id"] = row["id"]
             user = user_dict(row)
     status = "AI Model: ThermalFireCNN (Active)" if get_cnn_model() is not None else "AI Model: Spectral Classifier"
     return render_template_string(HTML_PAGE, model_status=status, current_user_json=json.dumps(user))
@@ -2098,24 +2516,32 @@ def api_register():
         return jsonify({"error": "Please fill all required fields (password min 4 characters)."}), 400
 
     now_ist = datetime.now(IST).strftime("%Y-%m-%d %I:%M %p IST")
+    pw_hash = generate_password_hash(pw)
     try:
         with get_db() as conn:
             cur = conn.execute(
                 """INSERT INTO users (name, department, phone, email, area, designation, password_hash, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (name, dept, phone, email, area, role, generate_password_hash(pw), now_ist),
+                (name, dept, phone, email, area, role, pw_hash, now_ist),
             )
             uid = cur.lastrowid
             row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     except sqlite3.IntegrityError:
         return jsonify({"error": "An account with this email already exists. Please sign in instead."}), 400
 
+    session.permanent = True
     session["user_id"] = uid
+    session["user_profile"] = {
+        "name": row["name"], "department": row["department"], "phone": row["phone"],
+        "email": row["email"], "area": row["area"], "designation": row["designation"] or "",
+        "password_hash": row["password_hash"], "created_at": row["created_at"],
+    }
     sites = load_metadata()
     area_alerts = match_sites_for_user(row, sites)
     if area_alerts:
-        dispatch_offline_alerts_for_sites(area_alerts, only_user_id=uid)
-    return jsonify({"user": user_dict(row), "area_alerts": area_alerts})
+        dispatch_offline_alerts_async(area_alerts, only_user_id=uid)
+    resp = make_response(jsonify({"user": user_dict(row), "area_alerts": area_alerts}))
+    return attach_vault_cookie(resp, row)
 
 
 @app.route("/api/login", methods=["POST"])
@@ -2131,33 +2557,96 @@ def api_login():
             (ident_low, ident_low, ident),
         ).fetchone()
 
+    if not row:
+        for acc in read_vault_accounts():
+            if ident_low in (acc.get("name", "").lower(), acc.get("email", "").lower()) or ident == acc.get("phone", ""):
+                if check_password_hash(acc.get("password_hash", ""), pw):
+                    row = upsert_user_from_dict(acc)
+                    break
+
     if not row or not check_password_hash(row["password_hash"], pw):
         return jsonify({"error": "Invalid name/email/phone or password."}), 401
 
+    session.permanent = True
     session["user_id"] = row["id"]
+    session["user_profile"] = {
+        "name": row["name"], "department": row["department"], "phone": row["phone"],
+        "email": row["email"], "area": row["area"], "designation": row["designation"] or "",
+        "password_hash": row["password_hash"], "created_at": row["created_at"],
+    }
     sites = load_metadata()
     area_alerts = match_sites_for_user(row, sites)
     if area_alerts:
-        dispatch_offline_alerts_for_sites(area_alerts, only_user_id=row["id"])
-    return jsonify({"user": user_dict(row), "area_alerts": area_alerts})
+        dispatch_offline_alerts_async(area_alerts, only_user_id=row["id"])
+    resp = make_response(jsonify({"user": user_dict(row), "area_alerts": area_alerts}))
+    return attach_vault_cookie(resp, row)
 
 
 @app.route("/api/my_area_alerts")
 def api_my_area_alerts():
     uid = session.get("user_id")
-    if not uid:
+    prof = session.get("user_profile")
+    if not (uid or prof):
         return jsonify([])
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone() if uid else None
+        if prof and (not row or (row["email"] or "").lower() != (prof.get("email") or "").lower()):
+            row = upsert_user_from_dict(prof)
+            if row:
+                session["user_id"] = row["id"]
     if not row:
         return jsonify([])
-    return jsonify(match_sites_for_user(row, load_metadata()))
+    combined = load_metadata() + build_live_firms_alert_sites(limit=6)
+    return jsonify(match_sites_for_user(row, combined))
 
 
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
     session.pop("user_id", None)
+    session.pop("user_profile", None)
     return jsonify({"ok": True})
+
+
+_VILLAGES_CACHE = {}
+
+
+@app.route("/api/villages")
+def api_villages():
+    try:
+        south = float(request.args.get("south", 0))
+        north = float(request.args.get("north", 0))
+        west = float(request.args.get("west", 0))
+        east = float(request.args.get("east", 0))
+    except Exception:
+        return jsonify([])
+    if (north - south) > 2.0 or (east - west) > 2.0:
+        return jsonify([])
+    ckey = (round(south, 2), round(north, 2), round(west, 2), round(east, 2))
+    cached = _VILLAGES_CACHE.get(ckey)
+    if cached and (time.time() - cached[0]) < 300:
+        return jsonify(cached[1])
+    places = []
+    try:
+        ov_q = f"""
+        [out:json][timeout:5];
+        node["place"~"village|hamlet|isolated_dwelling|locality|town"]({south},{west},{north},{east});
+        out 80;
+        """
+        ov = requests.post("https://overpass-api.de/api/interpreter", data={"data": ov_q}, timeout=5.5)
+        if ov.ok:
+            for el in ov.json().get("elements", []):
+                tags = el.get("tags", {})
+                if tags.get("name"):
+                    places.append({
+                        "name": tags["name"],
+                        "type": tags.get("place", "village").replace("_", " ").title(),
+                        "lat": float(el["lat"]),
+                        "lon": float(el["lon"]),
+                    })
+    except Exception:
+        pass
+    _VILLAGES_CACHE[ckey] = (time.time(), places)
+    return jsonify(places)
 
 
 @app.route("/dataset/<path:filename>")
@@ -2172,7 +2661,30 @@ def api_sites():
 
 @app.route("/api/live_india_fires")
 def api_live_fires():
-    return jsonify(fetch_nasa_india_fires(include_modis=False))
+    return jsonify(fetch_nasa_india_fires(include_modis=False, enrich_places=True))
+
+
+def site_matches_geo(site: dict, geo: dict) -> bool:
+    bounds = geo["bounds"]
+    lat, lon = float(site["lat"]), float(site["lon"])
+    if not (bounds[0] <= lat <= bounds[1] and bounds[2] <= lon <= bounds[3]):
+        return False
+    if not point_in_geojson(lat, lon, geo.get("geojson")):
+        return False
+    target_state = (geo.get("target_state") or "").strip().lower()
+    if target_state:
+        site_blob = f"{site.get('state', '')} {site.get('exact_location', '')}".lower()
+        # Reject sites explicitly belonging to another state when polygon simplification is coarse
+        known_other_states = [
+            "kerala", "tamil nadu", "andhra pradesh", "telangana", "maharashtra",
+            "goa", "odisha", "chhattisgarh", "jharkhand", "west bengal",
+            "gujarat", "rajasthan", "haryana", "uttarakhand", "madhya pradesh",
+            "uttar pradesh", "bihar", "assam", "punjab", "karnataka",
+        ]
+        for st in known_other_states:
+            if st != target_state and st in site_blob and target_state not in site_blob:
+                return False
+    return True
 
 
 @app.route("/api/search_live", methods=["POST"])
@@ -2185,34 +2697,64 @@ def api_search_live():
     try:
         geo = geocode_india(query)
         bounds = geo["bounds"]
-        existing_in_bounds = [
-            s for s in load_metadata()
-            if bounds[0] <= s["lat"] <= bounds[1] and bounds[2] <= s["lon"] <= bounds[3]
-        ]
+        all_records = load_metadata()
+        existing_in_bounds = [s for s in all_records if site_matches_geo(s, geo)]
+        matched_ids = [s["id"] for s in existing_in_bounds]
 
         need_modis = (len(existing_in_bounds) == 0) and not force_scan
-        live_hotspots = fetch_nasa_india_fires(bounds, firms_key, include_modis=need_modis)
+        live_hotspots = fetch_nasa_india_fires(
+            bounds,
+            firms_key,
+            include_modis=need_modis,
+            geojson=geo.get("geojson"),
+            target_state=geo.get("target_state", ""),
+            enrich_places=True,
+        )
 
         scanned_site = None
-        if live_hotspots:
-            h0 = live_hotspots[0]
-            already_scanned = any(abs(s["lat"] - h0["lat"]) < 0.1 and abs(s["lon"] - h0["lon"]) < 0.1 for s in existing_in_bounds)
-            if not already_scanned:
-                scanned_site = live_scan_site(f"Live Hotspot ({query.title()})", geo["display_name"].split(",")[0], h0["lat"], h0["lon"])
-        elif force_scan:
-            scanned_site = live_scan_site(f"Satellite Scan ({query.title()})", geo["display_name"].split(",")[0], geo["lat"], geo["lon"])
+        if force_scan:
+            target_lat, target_lon = geo["lat"], geo["lon"]
+            target_label = f"Satellite Scan ({query.title()})"
+            if live_hotspots:
+                target_lat, target_lon = live_hotspots[0]["lat"], live_hotspots[0]["lon"]
+                target_label = f"Live Hotspot ({query.title()})"
+            scanned_site = live_scan_site(
+                target_label,
+                geo.get("target_state") or geo["display_name"].split(",")[0],
+                target_lat,
+                target_lon,
+            )
 
         if scanned_site:
-            records = load_metadata()
-            records.insert(0, scanned_site)
+            all_records.insert(0, scanned_site)
+            matched_ids.insert(0, scanned_site["id"])
             with open(METADATA_JSON, "w", encoding="utf-8") as f:
-                json.dump(records, f, indent=2)
+                json.dump(all_records, f, indent=2)
             if scanned_site.get("is_big_alert"):
-                dispatch_offline_alerts_for_sites([scanned_site])
+                dispatch_offline_alerts_async([scanned_site])
+        elif live_hotspots:
+            live_alert_sites = []
+            for h in live_hotspots[:3]:
+                if h.get("frp", 0) >= 8.0:
+                    loc_str = h.get("place") or f"{h['lat']:.4f} N, {h['lon']:.4f} E"
+                    live_alert_sites.append({
+                        "id": f"firms_{round(h['lat'], 3)}_{round(h['lon'], 3)}",
+                        "category": "Unusual Fire",
+                        "state": h.get("resolved_state") or geo.get("target_state") or "India",
+                        "exact_location": loc_str,
+                        "max_temp_c": h.get("temp_c") or "--",
+                        "status_text": f"Big Alert — {h['title']} ({h['source']}, {h['date']})",
+                        "is_big_alert": True,
+                    })
+            if live_alert_sites:
+                dispatch_offline_alerts_async(live_alert_sites)
 
         return jsonify({
             "display_name": geo["display_name"],
             "bounds": bounds,
+            "target_state": geo.get("target_state", ""),
+            "geojson": geo.get("geojson"),
+            "matched_site_ids": matched_ids,
             "live_hotspots": live_hotspots,
             "existing_count": len(existing_in_bounds),
             "scanned_site": scanned_site,
@@ -2221,8 +2763,7 @@ def api_search_live():
         return jsonify({"error": str(err)}), 400
 
 
-if __name__ == "__main__":
-   os.makedirs(BASE_DIR, exist_ok=True)
+os.makedirs(BASE_DIR, exist_ok=True)
 init_db()
 if not app.debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
     threading.Thread(target=offline_monitor_loop, daemon=True).start()
