@@ -118,6 +118,18 @@ def init_db():
                 created_at TEXT NOT NULL
             )
         """)
+    seed_email = os.environ.get("DEFAULT_USER_EMAIL", "").strip().lower()
+    seed_pw = os.environ.get("DEFAULT_USER_PASSWORD", "").strip()
+    if seed_email and seed_pw:
+        upsert_user_from_dict({
+            "name": os.environ.get("DEFAULT_USER_NAME", "Officer").strip(),
+            "department": os.environ.get("DEFAULT_USER_DEPT", "Forest Department").strip(),
+            "phone": os.environ.get("DEFAULT_USER_PHONE", "").strip(),
+            "email": seed_email,
+            "area": os.environ.get("DEFAULT_USER_AREA", "India").strip(),
+            "designation": os.environ.get("DEFAULT_USER_ROLE", "Monitoring Officer").strip(),
+            "password_hash": generate_password_hash(seed_pw),
+        })
 
 
 def _vault_serializer():
@@ -268,15 +280,32 @@ def send_real_email(to_email: str, subject: str, body: str) -> str:
 
 def send_real_sms(to_phone: str, body: str) -> str:
     if not (TWILIO_SID and TWILIO_TOKEN and TWILIO_FROM):
-        return "Logged Offline"
+        return "Logged Offline (Twilio env vars missing)"
+    cleaned = re.sub(r"[\s\-()]+", "", str(to_phone or "").strip())
+    if re.fullmatch(r"\d{10}", cleaned):
+        cleaned = "+91" + cleaned
+    elif re.fullmatch(r"91\d{10}", cleaned):
+        cleaned = "+" + cleaned
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_SID}/Messages.json"
     try:
         r = requests.post(
-            f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_SID}/Messages.json",
+            url,
             auth=(TWILIO_SID, TWILIO_TOKEN),
-            data={"From": TWILIO_FROM, "To": to_phone, "Body": body},
+            data={"From": TWILIO_FROM, "To": cleaned, "Body": body},
             timeout=10,
         )
-        return "SMS Sent" if r.ok else f"SMS Error ({r.status_code})"
+        if r.ok:
+            return "SMS Sent"
+        trial_tpl = os.environ.get("TWILIO_TRIAL_TEMPLATE", "sms_appointment_reminders")
+        r2 = requests.post(
+            url,
+            auth=(TWILIO_SID, TWILIO_TOKEN),
+            data={"From": TWILIO_FROM, "To": cleaned, "Body": trial_tpl},
+            timeout=10,
+        )
+        if r2.ok:
+            return "SMS Sent (Trial Template)"
+        return f"SMS Error ({r.status_code}): {r.text[:160]}"
     except Exception as e:
         return f"SMS Error: {e}"
 
@@ -316,7 +345,7 @@ def dispatch_offline_alerts_for_sites(sites: list, only_user_id=None):
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (u["id"], s["id"], u["name"], "SMS", u["phone"], s["exact_location"], msg_text, sms_status, now_ist),
                 )
-                print(f"[OFFLINE ALERT] -> {u['name']} ({u['phone']} / {u['email']}) | {s['exact_location']}", flush=True)
+                print(f"[OFFLINE ALERT] -> {u['name']} ({u['phone']} / {u['email']}) | Email: {email_status} | SMS: {sms_status} | {s['exact_location']}", flush=True)
 
 
 def dispatch_offline_alerts_async(sites: list, only_user_id=None):
@@ -364,6 +393,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="AI Thermal Mapping — Live satellite thermal detection and classification of industrial fires and unusual wildfires across India using Sentinel-2, Landsat, and NASA VIIRS." />
   <title>AI Thermal Mapping — Satellite Thermal Detection &amp; Classification</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -422,7 +452,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     @keyframes splashLifecycle {
       0% { opacity: 1; }
       82% { opacity: 1; }
-      100% { opacity: 0; visibility: hidden; }
+      100% { opacity: 0; visibility: hidden; pointer-events: none; }
     }
 
     /* Authentication Screen */
@@ -679,7 +709,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
   <!-- 3-Second Entrance Splash Screen -->
-  <div id="splash">
+  <div id="splash" onclick="this.classList.add('hidden')">
     <div class="splash-inner">
       <div class="splash-ring"></div>
       <div class="splash-text">
@@ -698,7 +728,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <!-- STEP 1: SIMPLE LOGIN (Name / Email / Phone + Password) -->
       <div class="auth-subview active" id="viewLogin">
-        <p style="font-size:0.84rem;color:var(--muted);margin-bottom:12px;">Signed up once? Log in anytime below with your name, email, or mobile number.</p>
         <form id="loginForm" class="form-grid">
           <div class="field">
             <label>Name (or Registered Email / Phone)</label>
@@ -981,7 +1010,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <script>
-    setTimeout(() => { document.getElementById("splash").classList.add("hidden"); }, 3100);
+    setTimeout(() => { document.getElementById("splash").classList.add("hidden"); }, 2900);
 
     let currentUser = {{ current_user_json | safe }};
     let allSites = [];
@@ -1378,14 +1407,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     function buildAlertItemsHtml(sites) {
       const sorted = [...sites].sort((a, b) => (b.is_big_alert - a.is_big_alert) || (b.delta_t_c - a.delta_t_c));
 
-      const liveHtml = liveHotspots.map(h => `
-        <div class="alert-item BIG_ALERT" onclick="inspectLiveHotspot(${h.lat}, ${h.lon})">
+      const liveHtml = liveHotspots.map((h, idx) => `
+        <div class="alert-item BIG_ALERT" onclick="inspectLiveByIndex(${idx})">
           <div class="alert-left">
             <span class="lvl-BIG_ALERT">BIG ALERT &middot; LIVE SATELLITE HOTSPOT &middot; ${h.date}</span>
             <p>${h.title}</p>
             <small>Location: ${h.place || (h.lat.toFixed(4) + ' N, ' + h.lon.toFixed(4) + ' E')} | Source: ${h.source}</small>
           </div>
-          <span class="alert-cta">Inspect Location</span>
+          <span class="alert-cta">View Satellite Images</span>
         </div>
       `).join("");
 
@@ -1405,13 +1434,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return liveHtml + siteHtml || `<p style="color:var(--muted); padding:10px;">No live heat detected in this region.</p>`;
     }
 
-    function inspectLiveHotspot(lat, lon) {
-      const nearby = allSites.find(s => Math.abs(s.lat - lat) < 0.25 && Math.abs(s.lon - lon) < 0.25);
+    function inspectLiveByIndex(idx) {
+      const h = liveHotspots[idx];
+      if (!h) return;
+      inspectLiveHotspot(h.lat, h.lon, h.title, h.place);
+    }
+
+    async function inspectLiveHotspot(lat, lon, title = "", place = "") {
+      const nearby = allSites.find(s => Math.abs(s.lat - lat) < 0.08 && Math.abs(s.lon - lon) < 0.08);
       if (nearby) {
         openModal(nearby.id);
-      } else {
-        navigateTo("home", document.querySelector('[data-page="home"]'));
-        map.setView([lat, lon], 11);
+        return;
+      }
+
+      document.getElementById("mTitle").textContent = `Loading Satellite Imagery — ${place || (lat.toFixed(4) + ' N, ' + lon.toFixed(4) + ' E')}`;
+      document.getElementById("mSub").textContent = `Fetching Sentinel-2 (RGB, SWIR, Detected Hotspots) & Landsat Thermal passes...`;
+      document.getElementById("mContext").innerHTML = `<div class="ai-detail-box unusual"><span class="conf">Downloading Multi-Satellite Bands</span><div>Please wait a few seconds while Sentinel-2 L2A and Landsat 8/9 thermal imagery are retrieved for this exact hotspot.</div></div>`;
+      document.getElementById("mGrid").innerHTML = "";
+      document.getElementById("modal").classList.add("open");
+
+      try {
+        const res = await fetch("/api/scan_point", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lat, lon, title, place })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.site) throw new Error(data.error || "Could not load satellite images.");
+        const existingIdx = allSites.findIndex(x => x.id === data.site.id);
+        if (existingIdx === -1) {
+          allSites.unshift(data.site);
+          if (matchedSiteIds !== null) matchedSiteIds.add(data.site.id);
+        }
+        renderPills();
+        renderAll();
+        openModal(data.site.id);
+      } catch (err) {
+        document.getElementById("mContext").innerHTML = `<div class="ai-detail-box unusual"><span class="conf">Satellite Imagery Unavailable</span><div>${err.message || "Recent cloud-free Sentinel-2/Landsat scene unavailable here."}</div></div>`;
       }
     }
 
@@ -1437,11 +1496,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
         marker.addTo(markersLayer);
       });
 
-      liveHotspots.forEach(h => {
+      liveHotspots.forEach((h, idx) => {
         const m = L.circleMarker([h.lat, h.lon], {
           radius: 9, fillColor: "#DC2626", color: "#FEF08A", weight: 2.5, fillOpacity: 0.95
         });
-        m.bindPopup(`<b>LIVE ${h.source}</b><br/>${h.title}<br/>Location: ${h.place || (h.lat.toFixed(3) + ' N, ' + h.lon.toFixed(3) + ' E')}<br/>Date: ${h.date}`);
+        m.bindPopup(`
+          <b>LIVE ${h.source}</b><br/>${h.title}<br/>
+          Location: ${h.place || (h.lat.toFixed(3) + ' N, ' + h.lon.toFixed(3) + ' E')}<br/>
+          Date: ${h.date}<br/>
+          <button onclick="inspectLiveByIndex(${idx})" style="margin-top:6px;padding:4px 8px;cursor:pointer;">View 4 Satellite Images</button>
+        `);
         m.addTo(markersLayer);
       });
     }
@@ -2452,10 +2516,18 @@ def live_scan_site(name: str, state: str, lat: float, lon: float) -> dict:
     os.makedirs(out_dir, exist_ok=True)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_s2 = pool.submit(lambda: list(catalog.search(collections=["sentinel-2-l2a"], bbox=bbox, datetime=date_range, query={"eo:cloud_cover": {"lt": 45}}, max_items=4).items()))
-        f_ls = pool.submit(lambda: list(catalog.search(collections=["landsat-c2-l2"], bbox=bbox, datetime=date_range, query={"platform": {"in": ["landsat-8", "landsat-9"]}, "eo:cloud_cover": {"lt": 55}}, max_items=4).items()))
+        f_s2 = pool.submit(lambda: list(catalog.search(collections=["sentinel-2-l2a"], bbox=bbox, datetime=date_range, query={"eo:cloud_cover": {"lt": 55}}, max_items=4).items()))
+        f_ls = pool.submit(lambda: list(catalog.search(collections=["landsat-c2-l2"], bbox=bbox, datetime=date_range, query={"platform": {"in": ["landsat-8", "landsat-9"]}, "eo:cloud_cover": {"lt": 65}}, max_items=4).items()))
         s2_items = f_s2.result()
         ls_items = f_ls.result()
+
+    if not s2_items or not ls_items:
+        wide_start = (end_dt - timedelta(days=180)).strftime("%Y-%m-%d")
+        wide_range = f"{wide_start}/{end_dt.strftime('%Y-%m-%d')}"
+        if not s2_items:
+            s2_items = list(catalog.search(collections=["sentinel-2-l2a"], bbox=bbox, datetime=wide_range, query={"eo:cloud_cover": {"lt": 85}}, max_items=4).items())
+        if not ls_items:
+            ls_items = list(catalog.search(collections=["landsat-c2-l2"], bbox=bbox, datetime=wide_range, query={"platform": {"in": ["landsat-8", "landsat-9"]}, "eo:cloud_cover": {"lt": 85}}, max_items=4).items())
 
     if not s2_items:
         raise ValueError("No recent Sentinel-2 imagery found for this location.")
@@ -2529,8 +2601,9 @@ def live_scan_site(name: str, state: str, lat: float, lon: float) -> dict:
 
     s2_6bands = np.nan_to_num(np.stack([r, g, b, nir, swir1, swir2], axis=0), nan=0.0)
     temp_clean = np.nan_to_num(temp_c, nan=0.0)
-    np.save(os.path.join(out_dir, "sentinel2_6bands.npy"), s2_6bands)
-    np.save(os.path.join(out_dir, "landsat_temp_celsius.npy"), temp_clean)
+    if TORCH_AVAILABLE:
+        np.save(os.path.join(out_dir, "sentinel2_6bands.npy"), s2_6bands)
+        np.save(os.path.join(out_dir, "landsat_temp_celsius.npy"), temp_clean)
 
     cnn_pred = run_cnn_inference(s2_6bands, temp_clean)
     swir_px = int(np.nansum(swir_fire_mask))
@@ -2593,6 +2666,17 @@ def live_scan_site(name: str, state: str, lat: float, lon: float) -> dict:
 @app.route("/health")
 def health():
     return jsonify({"ok": True})
+
+
+@app.route("/robots.txt")
+def robots_txt():
+    return "User-agent: *\nAllow: /\nSitemap: https://ai-thermal-mapping.onrender.com/sitemap.xml\n", 200, {"Content-Type": "text/plain"}
+
+
+@app.route("/sitemap.xml")
+def sitemap_xml():
+    xml = '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://ai-thermal-mapping.onrender.com/</loc><priority>1.0</priority></url></urlset>'
+    return xml, 200, {"Content-Type": "application/xml"}
 
 
 @app.route("/")
@@ -2808,6 +2892,34 @@ def site_matches_geo(site: dict, geo: dict) -> bool:
     return True
 
 
+@app.route("/api/scan_point", methods=["POST"])
+def api_scan_point():
+    p = request.get_json(force=True)
+    try:
+        lat = float(p.get("lat"))
+        lon = float(p.get("lon"))
+        title = (p.get("title") or "Live Thermal Hotspot").strip()
+        place = (p.get("place") or "").strip()
+
+        all_records = load_metadata()
+        for existing in all_records:
+            if abs(float(existing.get("lat", 0)) - lat) < 0.06 and abs(float(existing.get("lon", 0)) - lon) < 0.06:
+                return jsonify({"site": existing})
+
+        fallback_state = place.split(",")[-1].strip() if place else "India"
+        site = live_scan_site(title, fallback_state, lat, lon)
+        if place and (not site.get("exact_location") or "live" in site["exact_location"].lower()):
+            site["exact_location"] = place
+            site["name"] = place.split(",")[0]
+        all_records.insert(0, site)
+        save_metadata(all_records)
+        if site.get("is_big_alert"):
+            dispatch_offline_alerts_async([site])
+        return jsonify({"site": site})
+    except Exception as err:
+        return jsonify({"error": str(err)}), 400
+
+
 @app.route("/api/search_live", methods=["POST"])
 def api_search_live():
     p = request.get_json(force=True)
@@ -2822,11 +2934,10 @@ def api_search_live():
         existing_in_bounds = [s for s in all_records if site_matches_geo(s, geo)]
         matched_ids = [s["id"] for s in existing_in_bounds]
 
-        need_modis = (len(existing_in_bounds) == 0) and not force_scan
         live_hotspots = fetch_nasa_india_fires(
             bounds,
             firms_key,
-            include_modis=need_modis,
+            include_modis=False,
             geojson=geo.get("geojson"),
             target_state=geo.get("target_state", ""),
             enrich_places=True,
