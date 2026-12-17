@@ -330,8 +330,11 @@ def dispatch_offline_alerts_for_sites(sites: list, only_user_id=None):
                     f"{s['exact_location']} | Max Temp: {s['max_temp_c']}C | {s['status_text']}"
                 )
                 subj = f"URGENT: {s['category']} Detected in {s['state']}"
-                email_status = send_real_email(u["email"], subj, msg_text)
-                sms_status = send_real_sms(u["phone"], msg_text)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_em = pool.submit(send_real_email, u["email"], subj, msg_text)
+                    f_sm = pool.submit(send_real_sms, u["phone"], msg_text)
+                    email_status = f_em.result()
+                    sms_status = f_sm.result()
 
                 conn.execute(
                     """INSERT INTO alert_logs
@@ -378,9 +381,10 @@ def build_live_firms_alert_sites(limit: int = 3) -> list:
 
 
 def offline_monitor_loop():
+    time.sleep(12)
     while True:
         try:
-            sites = load_metadata() + build_live_firms_alert_sites(limit=6)
+            sites = load_metadata() + build_live_firms_alert_sites(limit=3)
             if sites:
                 dispatch_offline_alerts_for_sites(sites)
         except Exception:
@@ -1013,7 +1017,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     setTimeout(() => { document.getElementById("splash").classList.add("hidden"); }, 2900);
 
     let currentUser = {{ current_user_json | safe }};
-    let allSites = [];
+    let allSites = {{ initial_sites_json | safe }};
     let liveHotspots = [];
     let activeFilter = "All";
     let activeBounds = null;
@@ -1757,6 +1761,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         renderPills();
         renderAll();
         fetchVisibleVillages();
+        resolveVisibleHotspotPlaces();
 
         const regionalSites = getFilteredSites();
         if (liveHotspots.length === 0 && regionalSites.length === 0 && !data.scanned_site) {
@@ -1813,24 +1818,55 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
     }
 
-    async function loadInitial() {
+    async function resolveVisibleHotspotPlaces() {
+      const needPlace = (liveHotspots || []).slice(0, 4).filter(h => !h.place);
+      if (!needPlace.length) return;
       try {
-        const sitesRes = await fetch("/api/sites");
-        if (sitesRes.ok) {
-          allSites = await sitesRes.json();
-          renderPills();
-          renderAll();
-        }
+        const res = await fetch("/api/resolve_places", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ points: needPlace.map(h => ({ lat: h.lat, lon: h.lon })) })
+        });
+        if (!res.ok) return;
+        const resolved = await res.json();
+        let changed = false;
+        resolved.forEach(item => {
+          liveHotspots.forEach(h => {
+            if (Math.abs(h.lat - item.lat) < 0.001 && Math.abs(h.lon - item.lon) < 0.001 && item.place) {
+              h.place = item.place;
+              changed = true;
+            }
+          });
+        });
+        if (changed) renderAll();
       } catch (e) {}
+    }
+
+    async function loadInitial() {
+      if (allSites.length) {
+        renderPills();
+        renderAll();
+      } else {
+        try {
+          const sitesRes = await fetch("/api/sites");
+          if (sitesRes.ok) {
+            allSites = await sitesRes.json();
+            renderPills();
+            renderAll();
+          }
+        } catch (e) {}
+      }
       try {
         const firesRes = await fetch("/api/live_india_fires");
         if (firesRes.ok) {
           liveHotspots = await firesRes.json();
           renderAll();
+          resolveVisibleHotspotPlaces();
         }
       } catch (e) {}
     }
 
+    loadInitial();
     if (currentUser) {
       enterApp(currentUser, []);
     } else {
@@ -2289,62 +2325,70 @@ def _format_acq_ist(acq_date: str, acq_time: str) -> str:
         return acq_date or "Live"
 
 
+_FIRMS_LOCK = threading.Lock()
+
+
 def fetch_firms_south_asia_24h() -> list:
     now = time.time()
     if _FIRMS_CACHE["rows"] and (now - _FIRMS_CACHE["ts"]) < 900:
         return _FIRMS_CACHE["rows"]
 
-    feeds = [
-        ("NOAA-20 VIIRS 375m", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_South_Asia_24h.csv", "bright_ti4"),
-        ("NOAA-21 VIIRS 375m", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-21-viirs-c2/csv/J2_VIIRS_C2_South_Asia_24h.csv", "bright_ti4"),
-    ]
+    with _FIRMS_LOCK:
+        now = time.time()
+        if _FIRMS_CACHE["rows"] and (now - _FIRMS_CACHE["ts"]) < 900:
+            return _FIRMS_CACHE["rows"]
 
-    def pull_csv(label, url, temp_col):
-        items = []
-        try:
-            r = requests.get(url, headers={"User-Agent": "AIThermalMappingProject/1.0"}, timeout=4.5)
-            if not (r.ok and "latitude" in r.text):
-                return items
-            for row in csv.DictReader(r.text.splitlines()):
-                lat = float(row["latitude"])
-                lon = float(row["longitude"])
-                if not (6.0 <= lat <= 37.5 and 68.0 <= lon <= 97.5):
-                    continue
-                conf_raw = str(row.get("confidence", "")).strip().lower()
-                if conf_raw in ("l", "low"):
-                    continue
-                if conf_raw.isdigit() and int(conf_raw) < 50:
-                    continue
-                frp = float(row.get("frp") or 0.0)
-                if frp < 2.0:
-                    continue
-                bt_k = float(row.get(temp_col) or row.get("bright_ti4") or row.get("brightness") or 0.0)
-                temp_c = round(bt_k - 273.15, 1) if bt_k > 200 else None
-                items.append({
-                    "title": f"{label} Active Fire (FRP {frp:.1f} MW{f', {temp_c}°C' if temp_c else ''})",
-                    "lat": lat,
-                    "lon": lon,
-                    "frp": frp,
-                    "temp_c": temp_c,
-                    "confidence": conf_raw.upper() or "HIGH",
-                    "date": _format_acq_ist(row.get("acq_date", ""), row.get("acq_time", "")),
-                    "source": label,
-                    "place": "",
-                })
-        except Exception:
-            pass
-        return items
+        feeds = [
+            ("NOAA-20 VIIRS 375m", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_South_Asia_24h.csv", "bright_ti4"),
+            ("NOAA-21 VIIRS 375m", "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-21-viirs-c2/csv/J2_VIIRS_C2_South_Asia_24h.csv", "bright_ti4"),
+        ]
 
-    all_rows = []
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for res in pool.map(lambda f: pull_csv(*f), feeds):
-            all_rows.extend(res)
+        def pull_csv(label, url, temp_col):
+            items = []
+            try:
+                r = requests.get(url, headers={"User-Agent": "AIThermalMappingProject/1.0"}, timeout=3.5)
+                if not (r.ok and "latitude" in r.text):
+                    return items
+                for row in csv.DictReader(r.text.splitlines()):
+                    lat = float(row["latitude"])
+                    lon = float(row["longitude"])
+                    if not (6.0 <= lat <= 37.5 and 68.0 <= lon <= 97.5):
+                        continue
+                    conf_raw = str(row.get("confidence", "")).strip().lower()
+                    if conf_raw in ("l", "low"):
+                        continue
+                    if conf_raw.isdigit() and int(conf_raw) < 50:
+                        continue
+                    frp = float(row.get("frp") or 0.0)
+                    if frp < 2.0:
+                        continue
+                    bt_k = float(row.get(temp_col) or row.get("bright_ti4") or row.get("brightness") or 0.0)
+                    temp_c = round(bt_k - 273.15, 1) if bt_k > 200 else None
+                    items.append({
+                        "title": f"{label} Active Fire (FRP {frp:.1f} MW{f', {temp_c}°C' if temp_c else ''})",
+                        "lat": lat,
+                        "lon": lon,
+                        "frp": frp,
+                        "temp_c": temp_c,
+                        "confidence": conf_raw.upper() or "HIGH",
+                        "date": _format_acq_ist(row.get("acq_date", ""), row.get("acq_time", "")),
+                        "source": label,
+                        "place": "",
+                    })
+            except Exception:
+                pass
+            return items
 
-    all_rows.sort(key=lambda x: x["frp"], reverse=True)
-    if all_rows:
-        _FIRMS_CACHE["ts"] = now
-        _FIRMS_CACHE["rows"] = all_rows
-    return all_rows
+        all_rows = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for res in pool.map(lambda f: pull_csv(*f), feeds):
+                all_rows.extend(res)
+
+        all_rows.sort(key=lambda x: x["frp"], reverse=True)
+        if all_rows:
+            _FIRMS_CACHE["ts"] = time.time()
+            _FIRMS_CACHE["rows"] = all_rows
+        return _FIRMS_CACHE["rows"]
 
 
 def fetch_nasa_india_fires(bounds=None, firms_key: str = "", include_modis: bool = False, geojson=None, target_state: str = "", enrich_places: bool = False) -> list:
@@ -2693,7 +2737,12 @@ def index():
                     session["user_id"] = row["id"]
             user = user_dict(row)
     status = "AI Model: ThermalFireCNN (Active)" if get_cnn_model() is not None else "AI Model: Spectral Classifier"
-    return render_template_string(HTML_PAGE, model_status=status, current_user_json=json.dumps(user))
+    return render_template_string(
+        HTML_PAGE,
+        model_status=status,
+        current_user_json=json.dumps(user),
+        initial_sites_json=json.dumps(load_metadata()),
+    )
 
 
 @app.route("/api/register", methods=["POST"])
@@ -2920,6 +2969,17 @@ def api_scan_point():
         return jsonify({"error": str(err)}), 400
 
 
+@app.route("/api/resolve_places", methods=["POST"])
+def api_resolve_places():
+    pts = (request.get_json(force=True) or {}).get("points", [])[:4]
+    def do_one(pt):
+        lat, lon = float(pt["lat"]), float(pt["lon"])
+        p_str, st = quick_village_and_state(lat, lon)
+        return {"lat": lat, "lon": lon, "place": p_str, "state": st}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        return jsonify(list(pool.map(do_one, pts)))
+
+
 @app.route("/api/search_live", methods=["POST"])
 def api_search_live():
     p = request.get_json(force=True)
@@ -2940,7 +3000,7 @@ def api_search_live():
             include_modis=False,
             geojson=geo.get("geojson"),
             target_state=geo.get("target_state", ""),
-            enrich_places=True,
+            enrich_places=False,
         )
 
         scanned_site = None
